@@ -29,14 +29,25 @@ impl InterfaceInner {
             &self.caps.checksum
         ));
 
-        for tcp_socket in sockets
-            .items_mut()
-            .filter_map(|i| Socket::downcast_mut(&mut i.socket))
-        {
-            if tcp_socket.accepts(self, &ip_repr, &tcp_repr) {
-                return tcp_socket
-                    .process(self, &ip_repr, &tcp_repr)
-                    .map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
+        // The last ACK of a handshake that began with a SYN cookie is taken by a listening socket.
+        // The first data of that connection carries the same numbers, so a segment with an ACK is
+        // offered to the listening sockets only once no connection has taken it.
+        let has_ack = tcp_repr.ack_number.is_some();
+        for listening in [false, true] {
+            for tcp_socket in sockets
+                .items_mut()
+                .filter_map(|i| Socket::downcast_mut(&mut i.socket))
+                .filter(|s| !has_ack || s.is_listening() == listening)
+            {
+                if tcp_socket.accepts(self, &ip_repr, &tcp_repr) {
+                    return tcp_socket
+                        .process(self, &ip_repr, &tcp_repr)
+                        .map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
+                }
+            }
+            if !has_ack {
+                // One pass offered it to every socket.
+                break;
             }
         }
 

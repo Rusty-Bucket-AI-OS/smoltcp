@@ -299,3 +299,97 @@ pub fn tcp_listen_drops_unspecified_src() {
     assert_eq!(reply, None);
     assert!(sockets.get_mut::<tcp::Socket>(handle).is_listening());
 }
+
+/// The first data of a connection made with a SYN cookie acknowledges the cookie, as the last ACK
+/// of the handshake did. It must reach the connection, wherever in the set a listening socket is.
+#[test]
+#[cfg(all(feature = "medium-ip", feature = "socket-tcp", feature = "proto-ipv4"))]
+fn tcp_cookie_listener_leaves_data_to_its_connection() {
+    use crate::socket::tcp;
+
+    let (mut iface, mut sockets, _) = setup(Medium::Ip);
+    let [before, connection, after] = [(); 3].map(|()| {
+        let mut socket = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; 64]),
+            tcp::SocketBuffer::new(vec![0; 64]),
+        );
+        socket.set_syn_cookies(Some([7; 16]));
+        sockets.add(socket)
+    });
+
+    let client = Ipv4Address::new(127, 0, 0, 2);
+    let server = Ipv4Address::new(127, 0, 0, 1);
+    let isn = TcpSeqNumber(1000);
+    let mut segment = |sockets: &mut SocketSet, control, seq_number, ack_number, payload| {
+        let tcp = TcpRepr {
+            src_port: 65000,
+            dst_port: 1234,
+            control,
+            seq_number,
+            ack_number,
+            window_len: 1024,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload,
+        };
+        let mut tcp_bytes = vec![0u8; tcp.buffer_len()];
+        tcp.emit(
+            &mut TcpPacket::new_unchecked(&mut tcp_bytes),
+            &client.into(),
+            &server.into(),
+            &ChecksumCapabilities::default(),
+        );
+        let ip_repr = IpRepr::Ipv4(Ipv4Repr {
+            src_addr: client,
+            dst_addr: server,
+            next_header: IpProtocol::Tcp,
+            payload_len: tcp.buffer_len(),
+            hop_limit: 64,
+        });
+        let reply = iface.inner.process_tcp(sockets, false, ip_repr, &tcp_bytes);
+        reply.map(|packet| match packet.payload() {
+            IpPayload::Tcp(tcp) => (tcp.control, tcp.seq_number),
+            _ => unreachable!(),
+        })
+    };
+
+    // The connection is made while only its socket listens; then the others do too.
+    sockets
+        .get_mut::<tcp::Socket>(connection)
+        .listen(1234)
+        .unwrap();
+    let (control, cookie) = segment(&mut sockets, TcpControl::Syn, isn, None, &[]).unwrap();
+    assert_eq!(control, TcpControl::Syn);
+    segment(
+        &mut sockets,
+        TcpControl::None,
+        isn + 1,
+        Some(cookie + 1),
+        &[],
+    );
+    assert_eq!(
+        sockets.get::<tcp::Socket>(connection).state(),
+        tcp::State::Established
+    );
+    for handle in [before, after] {
+        sockets.get_mut::<tcp::Socket>(handle).listen(1234).unwrap();
+    }
+
+    segment(
+        &mut sockets,
+        TcpControl::Psh,
+        isn + 1,
+        Some(cookie + 1),
+        b"hello",
+    );
+    for handle in [before, after] {
+        assert!(sockets.get::<tcp::Socket>(handle).is_listening());
+    }
+    let mut data = [0; 8];
+    let socket = sockets.get_mut::<tcp::Socket>(connection);
+    assert_eq!(socket.recv_slice(&mut data), Ok(5));
+    assert_eq!(&data[..5], b"hello");
+}
