@@ -601,7 +601,7 @@ impl Interface {
 
         #[allow(unused_mut)]
         let mut res = sockets
-            .items()
+            .due_items()
             .filter_map(|item| {
                 let socket_poll_at = item.socket.poll_at(&mut self.inner);
                 match item.meta.poll_at(
@@ -615,6 +615,11 @@ impl Interface {
                 }
             })
             .min();
+
+        #[cfg(feature = "alloc")]
+        if let Some(timer) = sockets.next_timer() {
+            res = Some(res.map_or(timer, |at| at.min(timer)));
+        }
 
         #[cfg(feature = "proto-ipv6-slaac")]
         if self.inner.slaac_enabled {
@@ -722,7 +727,18 @@ impl Interface {
         }
 
         let mut result = PollResult::None;
-        for item in sockets.items_mut() {
+        #[cfg(feature = "alloc")]
+        sockets.begin_egress(
+            self.inner.now,
+            &self.inner.ip_addrs,
+            self.inner.caps.ip_mtu(),
+        );
+        let mut from = 0;
+        while let Some(slot) = sockets.next_due(from) {
+            from = slot + 1;
+            let Some(item) = sockets.item_mut(slot) else {
+                continue;
+            };
             if !item
                 .meta
                 .egress_permitted(self.inner.now, |ip_addr| self.inner.has_neighbor(&ip_addr))
@@ -820,6 +836,22 @@ impl Interface {
                     );
                 }
                 Ok(()) => {}
+            }
+
+            // A TCP socket is next visited when it is touched or its timer is due, unless it has
+            // more to do already, or something no one tells us about may let it go on.
+            #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+            if let Socket::Tcp(socket) = &item.socket {
+                let at = socket.poll_at(&mut self.inner);
+                let watch = item.meta.is_waiting() || socket.may_send_with_time();
+                // Its connection may have ended.
+                sockets.touch(slot);
+                match at {
+                    PollAt::Now => {}
+                    _ if watch => {}
+                    PollAt::Time(at) => sockets.rest(slot, Some(at)),
+                    PollAt::Ingress => sockets.rest(slot, None),
+                }
             }
         }
         result
@@ -971,15 +1003,15 @@ impl InterfaceInner {
         let mut handled_by_raw_socket = false;
 
         // Pass every IP packet to all raw sockets we have registered.
-        for raw_socket in sockets
-            .items_mut()
-            .filter_map(|i| raw::Socket::downcast_mut(&mut i.socket))
-        {
-            if raw_socket.accepts(ip_repr) {
+        sockets.any_other(|socket| {
+            if let Some(raw_socket) = raw::Socket::downcast_mut(socket)
+                && raw_socket.accepts(ip_repr)
+            {
                 raw_socket.process(self, ip_repr, ip_payload);
                 handled_by_raw_socket = true;
             }
-        }
+            false
+        });
         handled_by_raw_socket
     }
 

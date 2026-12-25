@@ -25,25 +25,31 @@ impl InterfaceInner {
         ));
 
         #[cfg(feature = "socket-udp")]
-        for udp_socket in sockets
-            .items_mut()
-            .filter_map(|i| UdpSocket::downcast_mut(&mut i.socket))
-        {
-            if udp_socket.accepts(self, &ip_repr, &udp_repr) {
+        if sockets.any_other(|socket| {
+            let Some(udp_socket) = UdpSocket::downcast_mut(socket) else {
+                return false;
+            };
+            let accepts = udp_socket.accepts(self, &ip_repr, &udp_repr);
+            if accepts {
                 udp_socket.process(self, meta, &ip_repr, &udp_repr, udp_packet.payload());
-                return None;
             }
+            accepts
+        }) {
+            return None;
         }
 
         #[cfg(feature = "socket-dns")]
-        for dns_socket in sockets
-            .items_mut()
-            .filter_map(|i| DnsSocket::downcast_mut(&mut i.socket))
-        {
-            if dns_socket.accepts(&ip_repr, &udp_repr) {
+        if sockets.any_other(|socket| {
+            let Some(dns_socket) = DnsSocket::downcast_mut(socket) else {
+                return false;
+            };
+            let accepts = dns_socket.accepts(&ip_repr, &udp_repr);
+            if accepts {
                 dns_socket.process(self, &ip_repr, &udp_repr, udp_packet.payload());
-                return None;
             }
+            accepts
+        }) {
+            return None;
         }
 
         // The packet wasn't handled by a socket, send an ICMP port unreachable packet.

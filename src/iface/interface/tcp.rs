@@ -1,6 +1,8 @@
 use super::*;
 
+use crate::iface::socket_set::Offer;
 use crate::socket::tcp::Socket;
+use crate::wire::IpEndpoint;
 
 impl InterfaceInner {
     pub(crate) fn process_tcp<'frame>(
@@ -32,22 +34,28 @@ impl InterfaceInner {
         // The last ACK of a handshake that began with a SYN cookie is taken by a listening socket.
         // The first data of that connection carries the same numbers, so a segment with an ACK is
         // offered to the listening sockets only once no connection has taken it.
-        let has_ack = tcp_repr.ack_number.is_some();
-        for listening in [false, true] {
-            for tcp_socket in sockets
-                .items_mut()
-                .filter_map(|i| Socket::downcast_mut(&mut i.socket))
-                .filter(|s| !has_ack || s.is_listening() == listening)
-            {
+        let offers: &[Offer] = match tcp_repr.ack_number {
+            Some(_) => &[Offer::Connections, Offer::Listening],
+            None => &[Offer::Both],
+        };
+        let local = IpEndpoint::new(dst_addr, tcp_repr.dst_port);
+        let remote = IpEndpoint::new(src_addr, tcp_repr.src_port);
+        sockets.settle();
+        for offer in offers {
+            let mut from = 0;
+            while let Some(slot) = sockets.next_tcp(local, remote, *offer, from) {
+                from = slot + 1;
+                let Some(tcp_socket) = sockets
+                    .item_mut(slot)
+                    .and_then(|i| Socket::downcast_mut(&mut i.socket))
+                else {
+                    continue;
+                };
                 if tcp_socket.accepts(self, &ip_repr, &tcp_repr) {
-                    return tcp_socket
-                        .process(self, &ip_repr, &tcp_repr)
-                        .map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
+                    let reply = tcp_socket.process(self, &ip_repr, &tcp_repr);
+                    sockets.touch(slot);
+                    return reply.map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
                 }
-            }
-            if !has_ack {
-                // One pass offered it to every socket.
-                break;
             }
         }
 

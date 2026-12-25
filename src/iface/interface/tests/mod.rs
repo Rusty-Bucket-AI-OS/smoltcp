@@ -1,3 +1,11 @@
+#[cfg(all(
+    feature = "alloc",
+    feature = "medium-ethernet",
+    feature = "proto-ipv4",
+    feature = "socket-tcp",
+    feature = "socket-udp"
+))]
+mod index;
 #[cfg(feature = "proto-ipv4")]
 mod ipv4;
 #[cfg(feature = "proto-ipv6")]

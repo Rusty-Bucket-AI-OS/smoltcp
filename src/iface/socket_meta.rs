@@ -96,6 +96,12 @@ impl Meta {
         }
     }
 
+    /// Whether the socket waits for its neighbor, which may be found at any time.
+    #[cfg(feature = "alloc")]
+    pub(crate) fn is_waiting(&self) -> bool {
+        matches!(self.neighbor_state, NeighborState::Waiting { .. })
+    }
+
     pub(crate) fn neighbor_missing(&mut self, timestamp: Instant, neighbor: IpAddress) {
         net_trace!(
             "{}: neighbor {} missing, silencing until t+{}",

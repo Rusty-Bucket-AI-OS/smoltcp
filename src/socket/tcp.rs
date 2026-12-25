@@ -3015,6 +3015,17 @@ impl<'a> Socket<'a> {
         Ok(())
     }
 
+    /// Whether time alone may let this socket send, which [`Self::poll_at`] does not tell: a
+    /// congestion controller may open its window as time passes.
+    #[cfg(feature = "alloc")]
+    pub(crate) fn may_send_with_time(&self) -> bool {
+        !self.tx_buffer.is_empty()
+            && !matches!(
+                self.congestion_controller,
+                congestion::AnyController::None(_)
+            )
+    }
+
     #[allow(clippy::if_same_then_else)]
     pub(crate) fn poll_at(&self, cx: &mut Context) -> PollAt {
         // The logic here mirrors the beginning of dispatch() closely.

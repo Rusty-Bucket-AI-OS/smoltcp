@@ -385,15 +385,15 @@ impl InterfaceInner {
         #[cfg(feature = "socket-icmp")]
         {
             use crate::socket::icmp::Socket as IcmpSocket;
-            for icmp_socket in _sockets
-                .items_mut()
-                .filter_map(|i| IcmpSocket::downcast_mut(&mut i.socket))
-            {
-                if icmp_socket.accepts_v6(self, &ip_repr, &icmp_repr) {
+            _sockets.any_other(|socket| {
+                if let Some(icmp_socket) = IcmpSocket::downcast_mut(socket)
+                    && icmp_socket.accepts_v6(self, &ip_repr, &icmp_repr)
+                {
                     icmp_socket.process_v6(self, &ip_repr, &icmp_repr);
                     handled_by_icmp_socket = true;
                 }
-            }
+                false
+            });
         }
 
         match icmp_repr {
