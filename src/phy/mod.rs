@@ -181,6 +181,14 @@ pub struct PacketMeta {
     /// If `None`, no segmentation will be performed by the device.
     #[cfg(feature = "segmentation-offload")]
     pub segmentation_offload_size: Option<NonZeroU16>,
+
+    /// On a packet received: its TCP segment is only for a connection there is already.
+    ///
+    /// A segment with an ACK is then not offered to listening sockets, so none of them checks
+    /// it as a SYN cookie (see `tcp::Socket::set_syn_cookies`). A device that limits how many
+    /// such segments a source may send sets this on those it did not count. A segment without
+    /// an ACK is not affected.
+    pub connections_only: bool,
 }
 
 /// A description of checksum behavior for a particular protocol.

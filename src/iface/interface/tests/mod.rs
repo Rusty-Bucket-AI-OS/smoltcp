@@ -195,6 +195,7 @@ pub fn tcp_not_accepted() {
     assert_eq!(
         iface.inner.process_tcp(
             &mut sockets,
+            PacketMeta::default(),
             false,
             IpRepr::Ipv6(Ipv6Repr {
                 src_addr: Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 2),
@@ -240,6 +241,7 @@ pub fn tcp_not_accepted() {
     assert_eq!(
         iface.inner.process_tcp(
             &mut sockets,
+            PacketMeta::default(),
             false,
             IpRepr::Ipv6(Ipv6Repr {
                 src_addr: Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 2),
@@ -293,6 +295,7 @@ pub fn tcp_listen_drops_unspecified_src() {
 
     let reply = iface.inner.process_tcp(
         &mut sockets,
+        PacketMeta::default(),
         false,
         IpRepr::Ipv4(Ipv4Repr {
             src_addr: Ipv4Address::UNSPECIFIED,
@@ -357,7 +360,10 @@ fn tcp_cookie_listener_leaves_data_to_its_connection() {
             payload_len: tcp.buffer_len(),
             hop_limit: 64,
         });
-        let reply = iface.inner.process_tcp(sockets, false, ip_repr, &tcp_bytes);
+        let reply =
+            iface
+                .inner
+                .process_tcp(sockets, PacketMeta::default(), false, ip_repr, &tcp_bytes);
         reply.map(|packet| match packet.payload() {
             IpPayload::Tcp(tcp) => (tcp.control, tcp.seq_number),
             _ => unreachable!(),
@@ -398,6 +404,88 @@ fn tcp_cookie_listener_leaves_data_to_its_connection() {
     }
     let mut data = [0; 8];
     let socket = sockets.get_mut::<tcp::Socket>(connection);
+    assert_eq!(socket.recv_slice(&mut data), Ok(5));
+    assert_eq!(&data[..5], b"hello");
+}
+
+/// A segment the device marks as only for a connection there is already is never checked as a SYN
+/// cookie, good as the cookie in it may be. The connection still gets such segments.
+#[rstest]
+#[case::ipv4(Ipv4Address::new(127, 0, 0, 2).into(), Ipv4Address::new(127, 0, 0, 1).into())]
+#[cfg(all(feature = "medium-ip", feature = "socket-tcp", feature = "proto-ipv4"))]
+#[cfg_attr(
+    feature = "proto-ipv6",
+    case::ipv6(
+        Ipv6Address::new(0xfd00, 0, 0, 0, 0, 0, 0, 2).into(),
+        Ipv6Address::new(0xfd00, 0, 0, 0, 0, 0, 0, 1).into()
+    )
+)]
+fn tcp_cookie_in_a_segment_for_connections_only(
+    #[case] client: IpAddress,
+    #[case] server: IpAddress,
+) {
+    use crate::socket::tcp;
+
+    let (mut iface, mut sockets, _) = setup(Medium::Ip);
+    let mut socket = tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0; 64]),
+        tcp::SocketBuffer::new(vec![0; 64]),
+    );
+    socket.set_syn_cookies(Some([7; 16]));
+    socket.listen(1234).unwrap();
+    let handle = sockets.add(socket);
+
+    let isn = TcpSeqNumber(1000);
+    let mut segment = |sockets: &mut SocketSet, only, control, seq, ack, payload| {
+        let tcp = TcpRepr {
+            src_port: 65000,
+            dst_port: 1234,
+            control,
+            seq_number: seq,
+            ack_number: ack,
+            window_len: 1024,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload,
+        };
+        let mut bytes = vec![0u8; tcp.buffer_len()];
+        tcp.emit(
+            &mut TcpPacket::new_unchecked(&mut bytes),
+            &client,
+            &server,
+            &ChecksumCapabilities::default(),
+        );
+        let ip_repr = IpRepr::new(client, server, IpProtocol::Tcp, bytes.len(), 64);
+        let meta = PacketMeta {
+            connections_only: only,
+            ..Default::default()
+        };
+        let reply = iface
+            .inner
+            .process_tcp(sockets, meta, false, ip_repr, &bytes);
+        reply.map(|packet| match packet.payload() {
+            IpPayload::Tcp(tcp) => (tcp.control, tcp.seq_number),
+            _ => unreachable!(),
+        })
+    };
+
+    // A request has no ACK, so the mark changes nothing for it.
+    let (control, cookie) = segment(&mut sockets, true, TcpControl::Syn, isn, None, &[]).unwrap();
+    assert_eq!(control, TcpControl::Syn);
+
+    let ack = Some(cookie + 1);
+    let reply = segment(&mut sockets, true, TcpControl::None, isn + 1, ack, &[]);
+    assert_eq!(reply.map(|(control, _)| control), Some(TcpControl::Rst));
+    assert!(sockets.get::<tcp::Socket>(handle).is_listening());
+
+    segment(&mut sockets, false, TcpControl::None, isn + 1, ack, &[]);
+    segment(&mut sockets, true, TcpControl::Psh, isn + 1, ack, b"hello");
+    let socket = sockets.get_mut::<tcp::Socket>(handle);
+    assert_eq!(socket.state(), tcp::State::Established);
+    let mut data = [0; 8];
     assert_eq!(socket.recv_slice(&mut data), Ok(5));
     assert_eq!(&data[..5], b"hello");
 }

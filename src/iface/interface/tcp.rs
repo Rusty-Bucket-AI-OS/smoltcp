@@ -8,6 +8,7 @@ impl InterfaceInner {
     pub(crate) fn process_tcp<'frame>(
         &mut self,
         sockets: &mut SocketSet,
+        meta: PacketMeta,
         handled_by_raw_socket: bool,
         ip_repr: IpRepr,
         ip_payload: &'frame [u8],
@@ -33,8 +34,10 @@ impl InterfaceInner {
 
         // The last ACK of a handshake that began with a SYN cookie is taken by a listening socket.
         // The first data of that connection carries the same numbers, so a segment with an ACK is
-        // offered to the listening sockets only once no connection has taken it.
+        // offered to the listening sockets only once no connection has taken it, and not at all
+        // if the device says so.
         let offers: &[Offer] = match tcp_repr.ack_number {
+            Some(_) if meta.connections_only => &[Offer::Connections],
             Some(_) => &[Offer::Connections, Offer::Listening],
             None => &[Offer::Both],
         };
