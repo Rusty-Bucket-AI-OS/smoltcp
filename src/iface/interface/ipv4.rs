@@ -212,11 +212,7 @@ impl InterfaceInner {
 
         #[cfg(feature = "medium-ethernet")]
         if self.is_unicast_v4(ipv4_repr.dst_addr) {
-            self.neighbor_cache.reset_expiry_if_existing(
-                IpAddress::Ipv4(ipv4_repr.src_addr),
-                source_hardware_addr,
-                self.now,
-            );
+            self.renew_neighbor(IpAddress::Ipv4(ipv4_repr.src_addr), source_hardware_addr);
         }
 
         match ipv4_repr.next_header {
