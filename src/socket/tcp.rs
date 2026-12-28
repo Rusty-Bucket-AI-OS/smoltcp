@@ -1237,6 +1237,16 @@ impl<'a> Socket<'a> {
         }
     }
 
+    /// Return whether the remote endpoint has finished sending, i.e. its FIN was received.
+    ///
+    /// This stays true once the socket is closed, however it was closed, until it is used
+    /// again. Data received before the FIN may still wait in the receive buffer; once that is
+    /// read, [recv](#method.recv) returns `Err(RecvError::Finished)`.
+    #[inline]
+    pub fn remote_finished(&self) -> bool {
+        self.rx_fin_received
+    }
+
     /// Check whether the transmit half of the full-duplex connection is open
     /// (see [may_send](#method.may_send)), and the transmit buffer is not full.
     #[inline]
@@ -6404,6 +6414,37 @@ mod test {
     }
 
     #[test]
+    fn test_remote_finished_only_after_a_fin() {
+        let rst = TcpRepr {
+            control: TcpControl::Rst,
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1),
+            ..SEND_TEMPL
+        };
+        let mut s = socket_established();
+        assert!(!s.remote_finished());
+        send!(s, rst);
+        assert_eq!(s.state, State::Closed);
+        assert!(!s.remote_finished());
+
+        // Closing the socket after the FIN takes nothing back.
+        let mut s = socket_established();
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::CloseWait);
+        assert!(s.remote_finished());
+        s.abort();
+        assert!(s.remote_finished());
+    }
+
+    #[test]
     fn test_time_wait_timeout_keeps_unread_data() {
         let mut s = socket_fin_wait_2();
         send!(
@@ -6430,14 +6471,17 @@ mod test {
         assert_eq!(s.state, State::Closed);
         assert_eq!(s.remote_endpoint(), None);
         assert!(s.may_recv());
+        assert!(s.remote_finished());
         s.recv(|data| {
             assert_eq!(data, b"abc");
             (3, ())
         })
         .unwrap();
         assert_eq!(s.recv(|_| (0, ())), Err(RecvError::Finished));
+        assert!(s.remote_finished());
         // Nothing of the old connection is left for the next one.
         s.listen(LISTEN_END).unwrap();
+        assert!(!s.remote_finished());
         assert!(!s.can_recv());
         assert_eq!(s.recv(|_| (0, ())), Err(RecvError::InvalidState));
     }
