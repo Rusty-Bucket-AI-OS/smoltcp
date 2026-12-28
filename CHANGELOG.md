@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - tcp: a segment with an ACK is offered to the connections before the listening sockets, so that a listening socket with SYN cookies on never takes the first data of a connection another socket has.
 - iface: with the `alloc` feature a `SocketSet` keeps an index of its TCP sockets: a segment finds its connection without a walk of the set, and a poll visits only the TCP sockets that may have changed or whose timer is due, so an idle connection costs a poll nothing. Without `alloc` nothing changes.
 - phy: `PacketMeta::connections_only`: a device can mark a received packet so that its TCP segment, if it has an ACK, is offered to connections only and never checked as a SYN cookie by a listening socket.
+- tcp: received data that the application has not read yet is no longer thrown away when the TIME-WAIT state times out, and `recv` then still says `Finished`.
 
 ## [0.14.0] - 2026-08-07
 
