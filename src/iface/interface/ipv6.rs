@@ -243,11 +243,7 @@ impl InterfaceInner {
 
         #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
         if ipv6_repr.dst_addr.x_is_unicast() {
-            self.neighbor_cache.reset_expiry_if_existing(
-                IpAddress::Ipv6(ipv6_repr.src_addr),
-                source_hardware_addr,
-                self.now,
-            );
+            self.renew_neighbor(IpAddress::Ipv6(ipv6_repr.src_addr), source_hardware_addr);
         }
 
         self.process_nxt_hdr(

@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - tcp: `Socket::remote_finished`: whether the remote endpoint has finished sending (its FIN was received), without a read; it stays true once the socket is closed.
 - tcp: the zero-window probe timer stops when nothing is queued any more (a remote that acknowledged everything with its window shut made every poll send an empty segment), and what is still in flight gets the retransmit timer back.
 - tcp: a fast retransmission that the device has no room for is sent when it has; it was lost before, and no timer ran for it.
+- iface: a packet that comes through a router renews the router's neighbor cache entry, if it comes from the hardware address the entry has. Before, only a packet from the router's own IP address did, so a busy router was forgotten every minute and an answer that is sent only once (a SYN cookie's SYN|ACK) could be lost while it was asked for again.
 
 ## [0.14.0] - 2026-08-07
 

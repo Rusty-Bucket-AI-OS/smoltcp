@@ -1090,6 +1090,19 @@ impl InterfaceInner {
         }
     }
 
+    /// A packet from `src_addr` came from `source_hardware_addr`: renew the entry of the neighbor it came through, which is the
+    /// router for a source outside our networks. Only an entry that already has this hardware address is renewed; nothing is learned.
+    #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+    fn renew_neighbor(&mut self, src_addr: IpAddress, source_hardware_addr: HardwareAddress) {
+        // A route is only looked up for a unicast address, and a source may be unspecified.
+        if !src_addr.is_unicast() {
+            return;
+        }
+        let neighbor = self.route(&src_addr, self.now).unwrap_or(src_addr);
+        self.neighbor_cache
+            .reset_expiry_if_existing(neighbor, source_hardware_addr, self.now);
+    }
+
     #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
     fn lookup_hardware_addr<Tx>(
         &mut self,
