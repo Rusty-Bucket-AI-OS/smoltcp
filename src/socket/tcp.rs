@@ -246,7 +246,10 @@ impl RttEstimator {
         if let Some((sent_timestamp, sent_seq)) = self.timestamp
             && seq >= sent_seq
         {
-            self.sample((timestamp - sent_timestamp).total_millis() as u32);
+            // (No more than the longest timeout: a remote endpoint chooses when it acknowledges, and
+            // days would overflow the arithmetic of `sample`.)
+            let rtt = (timestamp - sent_timestamp).total_millis();
+            self.sample(rtt.min(RTTE_MAX_RTO as _) as u32);
             self.timestamp = None;
         }
     }
@@ -929,6 +932,9 @@ impl<'a> Socket<'a> {
         self.remote_win_shift = rx_cap_log2.saturating_sub(16) as u8;
         self.remote_mss = DEFAULT_MSS;
         self.remote_last_ts = None;
+        self.local_rx_last_ack = None;
+        self.local_rx_dup_acks = 0;
+        self.pending_fast_retransmit = false;
         self.ack_delay_timer = AckDelayTimer::Idle;
         self.challenge_ack_timer = Instant::from_secs(0);
 
@@ -2211,12 +2217,13 @@ impl<'a> Socket<'a> {
                     // Clear the remote endpoint, or we'll send an RST there.
                     self.set_state(State::Closed);
                     self.tuple = None;
-                } else if ack_len == 0 {
+                } else if ack_len == 0 && !(repr.payload.is_empty() && self.changes_window(repr)) {
                     // Duplicate ACK; our FIN has not been acknowledged.
                     // Per RFC 9293 (3.10.7.4), send a challenge ACK.
                     return self.challenge_ack_reply(cx, ip_repr, repr);
                 }
-                // Partial ACK: fall through to advance SND.UNA normally.
+                // Partial ACK or window update: fall through to advance SND.UNA and SND.WND
+                // normally.
             }
 
             _ => {
@@ -2230,11 +2237,7 @@ impl<'a> Socket<'a> {
 
         // RFC 1323: The window field (SEG.WND) in the header of every incoming segment, with the
         // exception of SYN segments, is left-shifted by Snd.Wind.Scale bits before updating SND.WND.
-        let scale = match repr.control {
-            TcpControl::Syn => 0,
-            _ => self.remote_win_scale.unwrap_or(0),
-        };
-        let new_remote_win_len = (repr.window_len as usize) << (scale as usize);
+        let new_remote_win_len = self.window_of(repr);
         let is_window_update = new_remote_win_len != self.remote_win_len;
         self.remote_win_len = new_remote_win_len;
 
@@ -2285,7 +2288,9 @@ impl<'a> Socket<'a> {
                         }
                     );
 
-                    if self.local_rx_dup_acks == 3 {
+                    // (With no data queued only our FIN is in flight, which the retransmit timer
+                    // sends again; a fast retransmission would only stop that timer.)
+                    if self.local_rx_dup_acks == 3 && !self.tx_buffer.is_empty() {
                         self.timer.set_for_fast_retransmit();
                         net_debug!("started fast retransmit");
                     }
@@ -2331,6 +2336,11 @@ impl<'a> Socket<'a> {
             // deallocated from the buffer.
             if self.remote_last_seq < self.local_seq_no {
                 self.remote_last_seq = self.local_seq_no
+            }
+
+            // What was to be sent again has arrived.
+            if ack_all {
+                self.pending_fast_retransmit = false;
             }
         }
 
@@ -2466,6 +2476,19 @@ impl<'a> Socket<'a> {
         } else {
             None
         }
+    }
+
+    /// The window that a segment advertises, in octets.
+    fn window_of(&self, repr: &TcpRepr) -> usize {
+        let scale = match repr.control {
+            TcpControl::Syn => 0,
+            _ => self.remote_win_scale.unwrap_or(0),
+        };
+        (repr.window_len as usize) << (scale as usize)
+    }
+
+    fn changes_window(&self, repr: &TcpRepr) -> bool {
+        self.window_of(repr) != self.remote_win_len
     }
 
     fn timed_out(&self, timestamp: Instant) -> bool {
@@ -2686,6 +2709,23 @@ impl<'a> Socket<'a> {
             // infinite polling loop where `poll_at` returns `Now` but `dispatch`
             // can't actually do anything.
             self.timer.set_for_idle(cx.now(), self.keep_alive);
+
+            // With the window shut nothing more is sent, and no timer would run to find out that
+            // it opened again: probe for it.
+            if self.remote_win_len == 0
+                && !self.tx_buffer.is_empty()
+                && matches!(
+                    self.state,
+                    State::Established
+                        | State::FinWait1
+                        | State::Closing
+                        | State::CloseWait
+                        | State::LastAck
+                )
+            {
+                let delay = self.rtte.retransmission_timeout();
+                self.timer.set_for_zero_window_probe(cx.now(), delay);
+            }
 
             // Inform RTTE, so that it can avoid bogus measurements.
             self.rtte.on_retransmit();
@@ -9265,6 +9305,173 @@ mod test {
             payload: &b"123456"[..],
             ..RECV_TEMPL
         }));
+    }
+
+    #[test]
+    fn test_ack_after_days_does_not_overflow_the_rtt() {
+        // The remote endpoint decides when it acknowledges, twice after ten days.
+        let mut s = socket_established();
+        let day = 24 * 60 * 60 * 1_000;
+        for i in 0..2usize {
+            s.send_slice(b"a").unwrap();
+            let at = 10 * day * i as i64;
+            recv!(s, time at, Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + i,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"a"[..],
+                ..RECV_TEMPL
+            }));
+            send!(s, time at + 10 * day, TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + i + 1),
+                ..SEND_TEMPL
+            });
+        }
+        assert_eq!(
+            s.rtte.retransmission_timeout(),
+            Duration::from_millis(RTTE_MAX_RTO as _)
+        );
+    }
+
+    #[test]
+    fn test_timeout_with_the_window_shut_probes() {
+        // The window goes shut, open and shut again with a segment in flight that is lost.
+        let mut s = socket_established();
+        s.send_slice(b"abcdef").unwrap();
+        recv!(s, time 0, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"abcdef"[..],
+            ..RECV_TEMPL
+        }));
+        for (at, window_len) in [(10, 0), (20, 256), (30, 0)] {
+            send!(s, time at, TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                window_len,
+                ..SEND_TEMPL
+            });
+        }
+        recv_nothing!(s, time 5_000);
+        assert!(s.timer.is_zero_window_probe());
+        recv!(s, time 70_000, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"a"[..],
+            ..RECV_TEMPL
+        }));
+    }
+
+    #[test]
+    fn test_last_ack_takes_a_window_update() {
+        // Our last data and the FIN wait for the window, and the update acknowledges nothing new.
+        let mut s = socket_close_wait();
+        s.remote_win_len = 0;
+        s.send_slice(b"abcdef").unwrap();
+        s.close();
+        assert_eq!(s.state, State::LastAck);
+        send!(s, time 10, TcpRepr {
+            seq_number: REMOTE_SEQ + 1 + 1,
+            ack_number: Some(LOCAL_SEQ + 1),
+            window_len: 256,
+            ..SEND_TEMPL
+        });
+        assert_eq!(s.remote_win_len, 256);
+        recv!(s, time 10, Ok(TcpRepr {
+            control: TcpControl::Fin,
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1 + 1),
+            payload: &b"abcdef"[..],
+            ..RECV_TEMPL
+        }));
+    }
+
+    #[test]
+    fn test_duplicate_acks_leave_a_lone_fin_its_timer() {
+        let mut s = socket_established();
+        s.close();
+        let fin = TcpRepr {
+            control: TcpControl::Fin,
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            ..RECV_TEMPL
+        };
+        recv!(s, time 0, Ok(fin));
+        // (The first one is only what the others repeat.)
+        for _ in 0..4 {
+            send!(s, time 10, TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            });
+        }
+        recv_nothing!(s, time 20);
+        recv!(s, time 5_000, Ok(fin));
+    }
+
+    /// A socket whose fast retransmission the device had no room for.
+    fn socket_with_a_refused_fast_retransmit() -> TestSocket {
+        let mut s = socket_established();
+        s.send_slice(b"abcdef").unwrap();
+        recv!(s, time 0, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"abcdef"[..],
+            ..RECV_TEMPL
+        }));
+        for _ in 0..4 {
+            send!(s, time 10, TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            });
+        }
+        let TestSocket { socket, cx } = &mut s;
+        assert_eq!(socket.dispatch(cx, |_, _, _| Err(())), Err(()));
+        assert!(s.pending_fast_retransmit);
+        s
+    }
+
+    #[test]
+    fn test_refused_fast_retransmit_is_forgotten_once_acked() {
+        let mut s = socket_with_a_refused_fast_retransmit();
+        send!(s, time 20, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + 6),
+            ..SEND_TEMPL
+        });
+        assert!(!s.pending_fast_retransmit);
+        s.send_slice(b"123456").unwrap();
+        recv!(s, time 30, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 6,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"123456"[..],
+            ..RECV_TEMPL
+        }));
+        recv_nothing!(s, time 30);
+    }
+
+    #[test]
+    fn test_refused_fast_retransmit_after_a_timeout_sends_in_order() {
+        // Nothing counts as in flight after a timeout, so the usual way sends from the start.
+        let mut s = socket_with_a_refused_fast_retransmit();
+        s.remote_last_seq = s.local_seq_no;
+        s.remote_win_len = 3;
+        recv!(s, time 20, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"abc"[..],
+            ..RECV_TEMPL
+        }));
+    }
+
+    #[test]
+    fn test_refused_fast_retransmit_is_not_kept_for_the_next_connection() {
+        let mut s = socket_with_a_refused_fast_retransmit();
+        s.abort();
+        s.reset();
+        assert!(!s.pending_fast_retransmit);
+        assert_eq!((s.local_rx_dup_acks, s.local_rx_last_ack), (0, None));
     }
 
     #[test]

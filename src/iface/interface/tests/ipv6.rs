@@ -1866,3 +1866,68 @@ fn test_solicited_node_multicast_autojoin(#[case] medium: Medium) {
     assert!(!iface.has_multicast_group(addr1.solicited_node()));
     assert!(!iface.has_multicast_group(addr2.solicited_node()));
 }
+
+/// Whether the router's entry, made at 0 s, is still good at 61 s after a packet at 59 s from `src_addr` and `src_hw`.
+#[cfg(all(feature = "medium-ethernet", feature = "socket-udp"))]
+fn router_known_after_packet(src_addr: Ipv6Address, src_hw: EthernetAddress) -> bool {
+    let (mut iface, mut sockets, _device) = setup(Medium::Ethernet);
+    let router = Ipv6Address::new(0xfdbe, 0, 0, 0, 0, 0, 0, 0xfe);
+    let router_hw = EthernetAddress([0x52, 0x54, 0, 0, 0, 1]);
+    iface.routes_mut().add_default_ipv6_route(router).unwrap();
+    iface
+        .inner
+        .neighbor_cache
+        .fill(router.into(), router_hw.into(), Instant::ZERO);
+
+    let dst_addr = Ipv6Address::new(0xfdbe, 0, 0, 0, 0, 0, 0, 1);
+    let udp = UdpRepr {
+        src_port: 67,
+        dst_port: 68,
+    };
+    let ip = Ipv6Repr {
+        src_addr,
+        dst_addr,
+        next_header: IpProtocol::Udp,
+        payload_len: udp.header_len() + 4,
+        hop_limit: 64,
+    };
+    let mut bytes = vec![0u8; 14 + ip.buffer_len() + ip.payload_len];
+    let mut frame = EthernetFrame::new_unchecked(&mut bytes);
+    frame.set_dst_addr(EthernetAddress([0x02; 6]));
+    frame.set_src_addr(src_hw);
+    frame.set_ethertype(EthernetProtocol::Ipv6);
+    let mut packet = Ipv6Packet::new_unchecked(frame.payload_mut());
+    ip.emit(&mut packet);
+    udp.emit(
+        &mut UdpPacket::new_unchecked(packet.payload_mut()),
+        &src_addr.into(),
+        &dst_addr.into(),
+        4,
+        |payload| payload.fill(0),
+        &ChecksumCapabilities::default(),
+    );
+
+    iface.inner.now = Instant::from_secs(59);
+    let _ = iface.inner.process_ethernet(
+        &mut sockets,
+        PacketMeta::default(),
+        &bytes,
+        &mut iface.fragments,
+    );
+    iface.inner.now = Instant::from_secs(61);
+    iface
+        .inner
+        .has_neighbor(&IpAddress::v6(0x2001, 0xdb8, 0, 0, 0, 0, 0, 9))
+}
+
+#[test]
+#[cfg(all(feature = "medium-ethernet", feature = "socket-udp"))]
+fn test_routed_packet_renews_the_router() {
+    let router_hw = EthernetAddress([0x52, 0x54, 0, 0, 0, 1]);
+    let other_hw = EthernetAddress([0x52, 0x54, 0, 0, 0, 2]);
+    let far = Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+    let neighbor = Ipv6Address::new(0xfdbe, 0, 0, 0, 0, 0, 0, 7);
+    assert!(router_known_after_packet(far, router_hw));
+    assert!(!router_known_after_packet(far, other_hw));
+    assert!(!router_known_after_packet(neighbor, router_hw));
+}
