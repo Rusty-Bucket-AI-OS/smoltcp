@@ -2367,9 +2367,19 @@ impl<'a> Socket<'a> {
             tcp_trace!("starting zero-window-probe timer for t+{}", delay);
             self.timer.set_for_zero_window_probe(cx.now(), delay);
         }
-        if self.remote_win_len != 0 && self.timer.is_zero_window_probe() {
+        // (With nothing queued there is nothing to probe with: the timer would stay due, and every
+        // dispatch would send an empty segment.)
+        if (self.remote_win_len != 0 || self.tx_buffer.is_empty())
+            && self.timer.is_zero_window_probe()
+        {
             tcp_trace!("stopping zero-window-probe timer");
             self.timer.set_for_idle(cx.now(), self.keep_alive);
+            // The probe timer took the place of the retransmit timer: what is still in flight
+            // needs that one back.
+            if self.remote_last_seq != self.local_seq_no {
+                let rto = self.rtte.retransmission_timeout();
+                self.timer.set_for_retransmit(cx.now(), rto);
+            }
         }
 
         let payload_len = payload.len();
@@ -9168,6 +9178,87 @@ mod test {
                 ..RECV_TEMPL
             }]
         );
+    }
+
+    #[test]
+    fn test_zero_window_probe_ends_when_everything_is_acked() {
+        // The remote endpoint keeps its window shut, we close, and it acknowledges all we
+        // queued and our FIN, the window still shut. Nothing is left to probe for.
+        let mut s = socket_established();
+        s.send_slice(b"abcdef").unwrap();
+        send!(
+            s,
+            time 10,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                window_len: 0,
+                ..SEND_TEMPL
+            }
+        );
+        assert!(s.timer.is_zero_window_probe());
+        s.close();
+        send!(
+            s,
+            time 20,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 6 + 1),
+                window_len: 0,
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::FinWait2);
+
+        s.cx.set_now(Instant::from_millis(5_000));
+        let mut sent = 0;
+        for _ in 0..100 {
+            let TestSocket { socket, cx } = &mut s;
+            socket
+                .dispatch(cx, |_, _, _| {
+                    sent += 1;
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+        }
+        assert_eq!(sent, 0);
+        assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Ingress);
+    }
+
+    #[test]
+    fn test_zero_window_probe_gives_the_retransmit_timer_back() {
+        // Two segments in flight, the first is acknowledged with the window shut, the second is
+        // lost. When the window opens again, it is sent again after a timeout.
+        let mut s = socket_established();
+        s.remote_mss = 6;
+        s.send_slice(b"abcdef123456").unwrap();
+        recv!(s, time 0, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"abcdef"[..],
+            ..RECV_TEMPL
+        }));
+        recv!(s, time 0, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 6,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"123456"[..],
+            ..RECV_TEMPL
+        }));
+        for (at, window_len) in [(10, 0), (20, 256)] {
+            send!(s, time at, TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 6),
+                window_len,
+                ..SEND_TEMPL
+            });
+        }
+        assert!(s.timer.is_retransmit());
+        recv!(s, time 5_000, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 6,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"123456"[..],
+            ..RECV_TEMPL
+        }));
     }
 
     #[test]
