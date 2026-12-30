@@ -2050,6 +2050,9 @@ impl<'a> Socket<'a> {
             control = TcpControl::None;
         }
 
+        // Nothing comes after the remote's FIN: such data is ignored (RFC 9293, 3.10.7.4).
+        let after_fin = self.rx_fin_received;
+
         // Validate and update the state.
         match (self.state, control) {
             // RSTs are not accepted in the LISTEN state.
@@ -2393,7 +2396,7 @@ impl<'a> Socket<'a> {
         }
 
         let payload_len = payload.len();
-        if payload_len == 0 {
+        if payload_len == 0 || after_fin {
             return None;
         }
 
@@ -2500,7 +2503,7 @@ impl<'a> Socket<'a> {
 
     fn seq_to_transmit(&self, cx: &mut Context) -> bool {
         // Fast retransmits should always send, even if later congestion checks would disallow
-        if self.pending_fast_retransmit && self.flight_size() > 0 && !self.tx_buffer.is_empty() {
+        if self.pending_fast_retransmit && self.flight_size() > 0 {
             return true;
         }
 
@@ -2688,6 +2691,7 @@ impl<'a> Socket<'a> {
                 // had sent them. This will cause all data in the queue
                 // to be sent again.
                 self.remote_last_seq = self.local_seq_no;
+                self.pending_fast_retransmit = false;
 
                 // Inform RTTE, so that it can can handle RTO backoff
                 self.rtte.on_rto();
@@ -9463,6 +9467,96 @@ mod test {
             payload: &b"abc"[..],
             ..RECV_TEMPL
         }));
+    }
+
+    #[test]
+    fn test_refused_fast_retransmit_leaves_the_fin() {
+        // The data is acknowledged before the device has room again, the FIN is not.
+        let mut s = socket_established();
+        s.send_slice(b"abcdef").unwrap();
+        s.close();
+        recv!(s, time 0, Ok(TcpRepr {
+            control: TcpControl::Fin,
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"abcdef"[..],
+            ..RECV_TEMPL
+        }));
+        for _ in 0..4 {
+            send!(s, time 10, TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            });
+        }
+        {
+            let TestSocket { socket, cx } = &mut s;
+            assert_eq!(socket.dispatch(cx, |_, _, _| Err(())), Err(()));
+        }
+        send!(s, time 20, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + 6),
+            ..SEND_TEMPL
+        });
+        let fin = TcpRepr {
+            control: TcpControl::Fin,
+            seq_number: LOCAL_SEQ + 1 + 6,
+            ack_number: Some(REMOTE_SEQ + 1),
+            ..RECV_TEMPL
+        };
+        recv!(s, time 30, Ok(fin));
+        recv_nothing!(s, time 30);
+        recv!(s, time 5_000, Ok(fin));
+    }
+
+    #[test]
+    fn test_refused_fast_retransmit_is_forgotten_after_a_timeout() {
+        let mut s = socket_with_a_refused_fast_retransmit();
+        s.timer
+            .set_for_retransmit(Instant::from_millis(10), Duration::from_millis(10));
+        let segment = TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"abcdef"[..],
+            ..RECV_TEMPL
+        };
+        recv!(s, time 100, Ok(segment));
+        recv_nothing!(s, time 100);
+    }
+
+    #[test]
+    fn test_data_after_the_fin_is_ignored() {
+        // In CLOSE-WAIT, and in LAST-ACK with a new window and with an ACK of some of our data.
+        for (closed, acked, window_len) in [(false, 0, 256), (true, 0, 100), (true, 3, 256)] {
+            let mut s = socket_established();
+            send!(
+                s,
+                TcpRepr {
+                    control: TcpControl::Fin,
+                    seq_number: REMOTE_SEQ + 1,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    ..SEND_TEMPL
+                }
+            );
+            assert_eq!(s.state, State::CloseWait);
+            s.send_slice(b"abcdef").unwrap();
+            if closed {
+                s.close();
+            }
+            s.cx.set_now(Instant::from_millis(10));
+            let TestSocket { socket, cx } = &mut s;
+            socket.dispatch(cx, |_, _, _| Ok::<_, ()>(())).unwrap();
+            let repr = TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + acked),
+                window_len,
+                payload: &b"late"[..],
+                ..SEND_TEMPL
+            };
+            let _ = send(&mut s, Instant::from_millis(20), &repr);
+            assert_eq!(s.recv_queue(), 0);
+            assert!(!s.can_recv());
+        }
     }
 
     #[test]
