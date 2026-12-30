@@ -2477,7 +2477,7 @@ impl<'a> Socket<'a> {
 
     fn seq_to_transmit(&self, cx: &mut Context) -> bool {
         // Fast retransmits should always send, even if later congestion checks would disallow
-        if self.pending_fast_retransmit && !self.tx_buffer.is_empty() {
+        if self.pending_fast_retransmit && self.flight_size() > 0 && !self.tx_buffer.is_empty() {
             return true;
         }
 
@@ -2758,6 +2758,7 @@ impl<'a> Socket<'a> {
         };
 
         let mut is_zero_window_probe = false;
+        let mut fast_retransmit = false;
 
         #[cfg_attr(
             not(feature = "segmentation-offload"),
@@ -2814,12 +2815,12 @@ impl<'a> Socket<'a> {
                 let local_mss = cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN;
                 let effective_mss = local_mss.min(self.remote_mss).saturating_sub(options_len);
 
-                let offset = if self.pending_fast_retransmit {
+                let offset = if self.pending_fast_retransmit && self.flight_size() > 0 {
                     let size = effective_mss.min(self.tx_buffer.len());
                     repr.seq_number = self.local_seq_no;
                     repr.payload = self.tx_buffer.get_allocated(0, size);
 
-                    self.pending_fast_retransmit = false;
+                    fast_retransmit = true;
 
                     0
                 } else {
@@ -2972,6 +2973,11 @@ impl<'a> Socket<'a> {
         // for sure will not be successfully transmitted.
         ip_repr.set_payload_len(repr.buffer_len());
         emit(cx, packet_meta, (ip_repr, repr))?;
+
+        // (Not before: a device with no room would lose the retransmission, and no timer runs for it.)
+        if fast_retransmit {
+            self.pending_fast_retransmit = false;
+        }
 
         // We've sent something, whether useful data or a keep-alive packet, so rewind
         // the keep-alive timer.
@@ -9259,6 +9265,37 @@ mod test {
             payload: &b"123456"[..],
             ..RECV_TEMPL
         }));
+    }
+
+    #[test]
+    fn test_fast_retransmit_waits_for_a_device_with_no_room() {
+        let mut s = socket_established();
+        s.send_slice(b"abcdef").unwrap();
+        let segment = TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"abcdef"[..],
+            ..RECV_TEMPL
+        };
+        recv!(s, time 0, Ok(segment));
+        // (The first one is only what the others repeat.)
+        for _ in 0..4 {
+            send!(
+                s,
+                time 10,
+                TcpRepr {
+                    seq_number: REMOTE_SEQ + 1,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    ..SEND_TEMPL
+                }
+            );
+        }
+        let TestSocket { socket, cx } = &mut s;
+        assert_eq!(socket.dispatch(cx, |_, _, _| Err(())), Err(()));
+        recv!(s, time 20, Ok(segment));
+        recv_nothing!(s, time 30);
+        // Lost again: the timer runs.
+        recv!(s, time 5_000, Ok(segment));
     }
 
     #[test]

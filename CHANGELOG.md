@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - tcp: received data that the application has not read yet is no longer thrown away when the TIME-WAIT state times out, and `recv` then still says `Finished`.
 - tcp: `Socket::remote_finished`: whether the remote endpoint has finished sending (its FIN was received), without a read; it stays true once the socket is closed.
 - tcp: the zero-window probe timer stops when nothing is queued any more (a remote that acknowledged everything with its window shut made every poll send an empty segment), and what is still in flight gets the retransmit timer back.
+- tcp: a fast retransmission that the device has no room for is sent when it has; it was lost before, and no timer ran for it.
 
 ## [0.14.0] - 2026-08-07
 
